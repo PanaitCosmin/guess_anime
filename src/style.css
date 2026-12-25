@@ -38,7 +38,7 @@ h1{font:700 21px 'Space Grotesk';margin:0}
 .playerName b{font-size:13px}
 .playerName small{font-size:11px;color:#9291a2}
 .player strong{font:700 17px 'Space Grotesk';color:#c4b5fd}
-.full{width:100%;margin-top:18px}
+.full{width:100%;margin-top:18px;}
 .game{min-height:490px}
 .phaseLine{font-size:11px;letter-spacing:1.5px;font-weight:800;color:#c4b5fd;display:flex;align-items:center;gap:9px;margin-bottom:24px}
 .liveDot{width:7px;height:7px;border-radius:50%;background:#a78bfa;box-shadow:0 0 12px #a78bfa}

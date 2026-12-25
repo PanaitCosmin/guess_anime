@@ -1,0 +1,174 @@
+/* Anime selection browsing and confirmation UI */
+.videoResults {
+  max-height: min(58vh, 620px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+.videoResults .videoOption {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+  min-width: 0;
+}
+.videoOption .videoThumbnail {
+  display: block;
+  width: 120px;
+  min-width: 120px;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 7px;
+  background: #222;
+}
+.videoOptionInfo {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+.videoOptionInfo b,
+.videoOptionInfo small { overflow-wrap: anywhere; }
+.videoOptionInfo small { opacity: 0.72; }
+.videoOption .arrow { flex-shrink: 0; white-space: nowrap; }
+.browseLoading { text-align: center; padding: 10px; }
+.selectedVideoThumbnail {
+  display: block;
+  width: 100%;
+  max-height: 280px;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  border-radius: 10px;
+  background: #111;
+  margin: 14px 0;
+}
+.selectedTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  margin-top: 12px;
+}
+.selectedTitleText {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 7px;
+}
+.selectedTitleText small,
+.selectedVideoMeta { opacity: 0.72; }
+.selectedTitleText strong { overflow-wrap: anywhere; }
+.titleEditInput { width: 100%; min-width: 0; }
+.titleEditButton { flex-shrink: 0; }
+.selectedVideoMeta { margin: 8px 0 16px; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .videoOption .videoThumbnail { width: 96px; min-width: 96px; }
+  .videoOption { gap: 9px; }
+  .videoOption .arrow { font-size: 0.8rem; }
+}
+.roomCodeShare {
+  display: block;
+  margin-top: 18px;
+}
+.copyRoomCodeButton {
+  display: inline-block;
+  padding: 1px 4px;
+  margin: 0 2px;
+  font-size: 0.75rem;
+  line-height: inherit;
+  vertical-align: baseline;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+/* Limited rounds, final leaderboard and rematch */
+.lobbyState { gap: 8px; }
+.roundSettings {
+  width: min(100%, 340px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 18px auto 0;
+  text-align: left;
+}
+.roundSettings label { font-weight: 600; }
+.roundSettings select,
+.customRoundsInput { width: 100%; min-width: 0; }
+.roundSettings small { opacity: .7; line-height: 1.4; }
+.finalResults { width: 100%; }
+.leaderboardFinal { width: 100%; max-width: 620px; margin: 8px auto 0; }
+.podium {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
+  gap: 10px;
+  margin: 22px 0 28px;
+}
+.podiumPlace {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+.podiumPlace b { max-width: 100%; overflow-wrap: anywhere; }
+.podiumPlace strong { font-size: .9rem; }
+.podiumMedal { font-size: 2rem; }
+.podiumBlock {
+  width: 100%;
+  display: grid;
+  place-items: center;
+  min-height: 68px;
+  border-radius: 9px 9px 0 0;
+  background: var(--panel-2, rgba(128,128,128,.18));
+  font-weight: 800;
+}
+.podium1 .podiumBlock { min-height: 104px; }
+.podium2 .podiumBlock { min-height: 82px; }
+.podium3 .podiumBlock { min-height: 62px; }
+.fullLeaderboard { text-align: left; }
+.fullLeaderboard h3 { margin: 0 0 10px; }
+.finalRankRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px solid rgba(128,128,128,.2);
+}
+.finalRankRow span { width: 28px; opacity: .7; }
+.finalRankRow b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.finalRankRow strong { white-space: nowrap; }
+.rematchPanel {
+  margin-top: 26px;
+  padding-top: 18px;
+  border-top: 1px solid rgba(128,128,128,.2);
+}
+.rematchPanel h3 { margin: 0 0 6px; }
+.rematchPanel .full { margin-top: 12px; }
+@media (max-width: 560px) {
+  .podium { gap: 6px; }
+  .podiumMedal { font-size: 1.6rem; }
+  .podiumPlace b { font-size: .82rem; }
+  .podiumPlace strong { font-size: .78rem; }
+}
+
+
+/* Final-round reveal countdown and player skip controls */
+.finalRevealActions {
+  display: flex;
+  gap: 10px;
+  margin-top: 20px;
+}
+.finalRevealActions button { flex: 1; min-width: 0; }
+.finalCountdownButton { cursor: default; opacity: .9; }
+.finalSkipButton { margin-top: 0; }
+@media (max-width: 420px) {
+  .finalRevealActions { flex-direction: column; }
+}

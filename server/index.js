@@ -27,6 +27,7 @@ app.use(express.json());
 app.use("/frames", express.static(path.join(__dirname, "public", "frames")));
 
 const rooms = new Map();
+const browseSessions = new Map();
 const maxPlayers = Number(process.env.MAX_PLAYERS || 8);
 const roundSeconds = Number(process.env.ROUND_SECONDS || 45);
 const guessSeconds = Number(process.env.GUESS_SECONDS || 25);
@@ -40,9 +41,17 @@ function publicRoom(room) {
       id: p.id, name: p.name, score: p.score, connected: p.connected
     })),
     roundNumber: room.roundNumber,
+    maxRounds: room.maxRounds,
+    rematchReadyIds: [...room.rematchReadyIds],
+    finalRevealSkipIds: [...room.finalRevealSkipIds],
     currentSelectorId: room.currentSelectorId,
     timestampPlayerId: room.timestampPlayerId,
-    selectedVideo: room.selectedVideo ? { title: room.selectedVideo.title } : null,
+    selectedVideo: room.selectedVideo ? {
+      videoId: room.selectedVideo.videoId,
+      title: room.selectedVideo.title,
+      animeTitle: room.selectedVideo.animeTitle,
+      durationSeconds: room.selectedVideo.durationSeconds
+    } : null,
     imageUrl: room.imageUrl || null,
     deadline: room.deadline || null,
     lastResult: room.lastResult || null
@@ -97,7 +106,7 @@ function similarity(a, b) {
 }
 
 function getVideos() {
-  return db.prepare("SELECT * FROM playlist_videos ORDER BY title").all();
+  return db.prepare("SELECT * FROM playlist_videos ORDER BY anime_title, title").all();
 }
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
@@ -107,6 +116,71 @@ app.get("/api/videos", (_req, res) => {
     videoId: v.video_id, title: v.title, animeTitle: v.anime_title,
     durationSeconds: v.duration_seconds, videoUrl: v.video_url
   })));
+});
+function createBrowseSession() {
+  const now = Date.now();
+
+  // Remove expired snapshots so old browsing sessions do not accumulate in memory.
+  for (const [id, session] of browseSessions) {
+    if (session.expiresAt <= now) browseSessions.delete(id);
+  }
+
+  const items = db.prepare(`
+    SELECT video_id, title, anime_title, duration_seconds, video_url
+    FROM playlist_videos
+    WHERE duration_seconds > 0 AND TRIM(anime_title) <> ''
+  `).all().map(v => ({
+    videoId: v.video_id,
+    title: v.title,
+    animeTitle: v.anime_title,
+    durationSeconds: v.duration_seconds,
+    videoUrl: v.video_url
+  }));
+
+  // Fisher-Yates shuffle: each eligible video appears exactly once in this snapshot.
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+
+  const sessionId = nanoid(18);
+  browseSessions.set(sessionId, {
+    items,
+    expiresAt: now + 30 * 60 * 1000
+  });
+
+  return { sessionId, session: browseSessions.get(sessionId) };
+}
+
+app.get("/api/videos/browse", (req, res) => {
+  const offset = Math.max(0, Number.parseInt(req.query.offset, 10) || 0);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
+
+  let sessionId = String(req.query.sessionId || "");
+  let session;
+
+  if (req.query.newSession === "1") {
+    ({ sessionId, session } = createBrowseSession());
+  } else {
+    session = browseSessions.get(sessionId);
+    if (!session || session.expiresAt <= Date.now()) {
+      if (sessionId) browseSessions.delete(sessionId);
+      return res.status(410).json({
+        error: "Your catalogue browsing session expired. Please reopen anime selection."
+      });
+    }
+    session.expiresAt = Date.now() + 30 * 60 * 1000;
+  }
+
+  const items = session.items.slice(offset, offset + limit);
+  const total = session.items.length;
+
+  res.json({
+    sessionId,
+    items,
+    total,
+    hasMore: offset + items.length < total
+  });
 });
 app.patch("/api/videos/:videoId", (req, res) => {
   const animeTitle = String(req.body.animeTitle || "").trim().slice(0, 120);
@@ -120,10 +194,12 @@ app.get("/api/videos/search", (req, res) => {
   if (!query) return res.json([]);
   const videos = getVideos();
   
-  const playableVideos = videos.filter(v => v.duration_seconds > 0);
+  const playableVideos = videos.filter(
+    v => v.duration_seconds > 0 && String(v.anime_title || "").trim()
+  );
 
   const fuse = new Fuse(playableVideos, {
-    keys: ["title", "anime_title"],
+    keys: ["anime_title"],
     threshold: 0.45,
     ignoreLocation: true
   });
@@ -138,10 +214,13 @@ app.post("/api/playlist/import", async (req, res) => {
     const playlistInput = req.body.playlistId || process.env.YOUTUBE_PLAYLIST_URL || process.env.YOUTUBE_PLAYLIST_ID;
     const videos = await importPlaylist(playlistInput);
     const insert = db.prepare(`
-      INSERT INTO playlist_videos(video_id,title,duration_seconds,video_url)
-      VALUES(@videoId,@title,@durationSeconds,@videoUrl)
-      ON CONFLICT(video_id) DO UPDATE SET title=excluded.title,
-      duration_seconds=excluded.duration_seconds, video_url=excluded.video_url
+      INSERT INTO playlist_videos(video_id,title,anime_title,duration_seconds,video_url)
+      VALUES(@videoId,@title,@animeTitle,@durationSeconds,@videoUrl)
+      ON CONFLICT(video_id) DO UPDATE SET
+      title=excluded.title,
+      anime_title=excluded.anime_title,
+      duration_seconds=excluded.duration_seconds,
+      video_url=excluded.video_url
     `);
     const transaction = db.transaction(rows => rows.forEach(row => insert.run(row)));
     transaction(videos);
@@ -155,7 +234,9 @@ function createRoom(name) {
   const code = nanoid(5).toUpperCase();
   const room = {
     code, hostId: null, players: new Map(), phase: "lobby",
-    roundNumber: 0, currentSelectorId: null, timestampPlayerId: null,
+    roundNumber: 0, maxRounds: 5, rematchReadyIds: new Set(), rematchRoomCode: null,
+    finalRevealSkipIds: new Set(),
+    currentSelectorId: null, timestampPlayerId: null,
     selectedVideo: null,
     preparedVideoPath: null,
     imageUrl: null,
@@ -209,6 +290,117 @@ io.on("connection", socket => {
     emitRoom(room);
   });
 
+  socket.on("game:set-rounds", ({ rounds }, callback = () => {}) => {
+    try {
+      const room = requireRoom(socket);
+      if (socket.id !== room.hostId) throw new Error("Only the host can change the number of rounds.");
+      if (room.phase !== "lobby") throw new Error("Round settings can only be changed in the lobby.");
+      const value = Number(rounds);
+      if (!Number.isInteger(value) || value < 1 || value > 100) {
+        throw new Error("Rounds must be a whole number between 1 and 100.");
+      }
+      room.maxRounds = value;
+      callback({ ok: true });
+      emitRoom(room);
+    } catch (error) { callback({ ok: false, error: error.message }); }
+  });
+
+  socket.on("game:play-again", (_payload, callback = () => {}) => {
+    try {
+      const oldRoom = requireRoom(socket);
+      if (oldRoom.phase !== "results") throw new Error("Play Again is only available after the game ends.");
+      const player = oldRoom.players.get(socket.id);
+      if (!player?.connected) throw new Error("Player is not connected to this room.");
+
+      // If the host and another player already created the rematch room,
+      // let players who respond later join that same room instead of getting
+      // stranded in the old results room by themselves.
+      if (oldRoom.rematchRoomCode) {
+        const newRoom = rooms.get(oldRoom.rematchRoomCode);
+        if (!newRoom || newRoom.phase !== "lobby") {
+          throw new Error("The new game has already started or is no longer available.");
+        }
+        if (newRoom.players.size >= maxPlayers) {
+          throw new Error("The new room is full.");
+        }
+
+        const movedPlayer = { ...player, score: 0, connected: true };
+        newRoom.players.set(socket.id, movedPlayer);
+        oldRoom.players.delete(socket.id);
+        oldRoom.rematchReadyIds.delete(socket.id);
+        socket.leave(oldRoom.code);
+        socket.join(newRoom.code);
+        socket.data.roomCode = newRoom.code;
+
+        callback({ ok: true, transferred: true, roomCode: newRoom.code });
+
+        if (oldRoom.players.size === 0) {
+          if (oldRoom.imageUrl) deleteFrame(oldRoom.imageUrl);
+          deletePreparedVideo(oldRoom.preparedVideoPath);
+          clearTimeout(oldRoom.timer);
+          rooms.delete(oldRoom.code);
+        } else {
+          emitRoom(oldRoom);
+        }
+        emitRoom(newRoom);
+        return;
+      }
+
+      if (oldRoom.rematchReadyIds.has(socket.id)) {
+        oldRoom.rematchReadyIds.delete(socket.id);
+        callback({ ok: true, waiting: true, ready: false });
+        emitRoom(oldRoom);
+        return;
+      }
+
+      oldRoom.rematchReadyIds.add(socket.id);
+      callback({ ok: true, waiting: true, ready: true });
+      emitRoom(oldRoom);
+
+      // The original host must opt in, and at least one other player must be ready.
+      if (!oldRoom.rematchReadyIds.has(oldRoom.hostId) || oldRoom.rematchReadyIds.size < 2) return;
+
+      const readyPlayers = [...oldRoom.rematchReadyIds]
+        .map(id => oldRoom.players.get(id))
+        .filter(p => p?.connected);
+      if (readyPlayers.length < 2) return;
+
+      const previousHostId = oldRoom.hostId;
+      const newRoom = createRoom("");
+      newRoom.hostId = previousHostId;
+      oldRoom.rematchRoomCode = newRoom.code;
+      newRoom.maxRounds = oldRoom.maxRounds;
+
+      for (const readyPlayer of readyPlayers) {
+        const movedPlayer = { ...readyPlayer, score: 0, connected: true };
+        newRoom.players.set(movedPlayer.id, movedPlayer);
+        const playerSocket = io.sockets.sockets.get(movedPlayer.id);
+        if (playerSocket) {
+          playerSocket.leave(oldRoom.code);
+          playerSocket.join(newRoom.code);
+          playerSocket.data.roomCode = newRoom.code;
+        }
+        oldRoom.players.delete(movedPlayer.id);
+      }
+
+      oldRoom.rematchReadyIds.clear();
+      if (!oldRoom.players.has(oldRoom.hostId)) {
+        oldRoom.hostId = [...oldRoom.players.values()].find(p => p.connected)?.id || null;
+      }
+
+      // The old room remains available to players who chose not to rematch.
+      if (oldRoom.players.size === 0) {
+        if (oldRoom.imageUrl) deleteFrame(oldRoom.imageUrl);
+        deletePreparedVideo(oldRoom.preparedVideoPath);
+        clearTimeout(oldRoom.timer);
+        rooms.delete(oldRoom.code);
+      } else {
+        emitRoom(oldRoom);
+      }
+      emitRoom(newRoom);
+    } catch (error) { callback({ ok: false, error: error.message }); }
+  });
+
   socket.on("game:start", (_payload, callback = () => {}) => {
     try {
       const room = requireRoom(socket);
@@ -219,41 +411,34 @@ io.on("connection", socket => {
     } catch (error) { callback({ ok: false, error: error.message }); }
   });
 
-  socket.on("turn:select-video", async ({ videoId }, callback = () => {}) => {
+  socket.on("turn:select-video", ({ videoId }, callback = () => {}) => {
     try {
       const room = requireRoom(socket);
-  
+
       if (room.phase !== "selecting" || socket.id !== room.currentSelectorId) {
         throw new Error("It is not your selection turn.");
       }
-  
+
       if (room.processing) {
         throw new Error("A video is already being checked.");
       }
-  
+
       const video = db.prepare(
         "SELECT * FROM playlist_videos WHERE video_id=?"
       ).get(videoId);
-  
+
       if (!video) {
         throw new Error("That video is not in the imported playlist.");
       }
-  
+
       if (!video.duration_seconds) {
         throw new Error("The video duration is unavailable.");
       }
-  
-      const timestampPlayerId = chooseOtherPlayer(
-        room,
-        room.currentSelectorId
-      );
-  
-      if (!timestampPlayerId) {
-        throw new Error("Another connected player is required.");
+
+      if (!String(video.anime_title || "").trim()) {
+        throw new Error("This video has no cleaned anime title. Reimport the playlist.");
       }
-  
-      room.processing = true;
-  
+
       room.selectedVideo = {
         videoId: video.video_id,
         title: video.title,
@@ -261,38 +446,76 @@ io.on("connection", socket => {
         durationSeconds: video.duration_seconds,
         videoUrl: video.video_url
       };
-  
-      room.answerTitle = video.anime_title || video.title;
-      room.phase = "validating";
-  
+      room.answerTitle = video.anime_title;
+      room.phase = "confirming";
+
+      callback({ ok: true });
       emitRoom(room);
-  
+    } catch (error) {
+      callback({ ok: false, error: error.message });
+    }
+  });
+
+  socket.on("turn:confirm-video", async ({ videoId, animeTitle }, callback = () => {}) => {
+    try {
+      const room = requireRoom(socket);
+
+      if (room.phase !== "confirming" || socket.id !== room.currentSelectorId) {
+        throw new Error("You cannot confirm this selection right now.");
+      }
+
+      if (room.processing) {
+        throw new Error("The selected video is already being prepared.");
+      }
+
+      if (!room.selectedVideo || room.selectedVideo.videoId !== videoId) {
+        throw new Error("The selected video could not be found. Please select it again.");
+      }
+
+      const cleanedTitle = String(animeTitle || "").trim().slice(0, 120);
+      if (!cleanedTitle) {
+        throw new Error("Anime title is required.");
+      }
+
+      const timestampPlayerId = chooseOtherPlayer(room, room.currentSelectorId);
+      if (!timestampPlayerId) {
+        throw new Error("Another connected player is required.");
+      }
+
+      db.prepare(
+        "UPDATE playlist_videos SET anime_title=? WHERE video_id=?"
+      ).run(cleanedTitle, videoId);
+
+      room.selectedVideo.animeTitle = cleanedTitle;
+      room.answerTitle = cleanedTitle;
+      room.processing = true;
+      room.phase = "validating";
+      emitRoom(room);
+
       try {
-        const prepared = await prepareVideo(video.video_url);
-  
+        const prepared = await prepareVideo(room.selectedVideo.videoUrl);
+
         room.preparedVideoPath = prepared.videoPath;
         room.timestampPlayerId = timestampPlayerId;
         room.processing = false;
         room.phase = "timestamp";
-  
+
         callback({ ok: true });
         emitRoom(room);
-  
       } catch (error) {
         room.processing = false;
         room.selectedVideo = null;
         room.answerTitle = null;
         room.timestampPlayerId = null;
         room.phase = "selecting";
-  
+
         const message =
           `The selected video could not be downloaded. Please choose another video. Details: ${error.message}`;
-  
+
         callback({ ok: false, error: message });
         emitRoom(room);
         io.to(room.code).emit("game:error", message);
       }
-  
     } catch (error) {
       callback({ ok: false, error: error.message });
     }
@@ -301,11 +524,27 @@ io.on("connection", socket => {
   socket.on("timestamp:submit", async ({ timestamp }, callback = () => {}) => {
     const room = rooms.get(socket.data.roomCode);
     try {
-      if (!room || room.phase !== "timestamp" || socket.id !== room.timestampPlayerId) throw new Error("You are not the selected timestamp player.");
-      if (room.processing) throw new Error("Timestamp processing is already underway.");
+      if (!room || room.phase !== "timestamp" || socket.id !== room.timestampPlayerId) {
+        throw new Error("You are not the selected timestamp player.");
+      }
+  
+      if (room.processing) {
+        throw new Error("Timestamp processing is already underway.");
+      }
+  
       const seconds = parseTimestamp(timestamp);
-      if (seconds === null) throw new Error("Use a timestamp such as 01:24 or 01:24.500.");
-      if (seconds < 0 || seconds >= room.selectedVideo.durationSeconds) throw new Error("Timestamp must be within the video duration.");
+  
+      if (seconds === null) {
+        throw new Error("Use a timestamp in MM:SS format, such as 01:24.");
+      }
+  
+      const maximumTimestamp = Math.max(0, room.selectedVideo.durationSeconds - 15);
+  
+      if (seconds < 0 || seconds > maximumTimestamp) {
+        throw new Error(
+          `Timestamp must be between 00:00 and ${formatTimestamp(maximumTimestamp)}.`
+        );
+      }
       room.processing = true;
       room.phase = "processing";
       emitRoom(room);
@@ -388,11 +627,33 @@ io.on("connection", socket => {
     }
   });
 
+  socket.on("game:skip-final-results", (_payload, callback = () => {}) => {
+    try {
+      const room = requireRoom(socket);
+      if (room.phase !== "finalReveal") throw new Error("The final-round results are not waiting to be skipped.");
+      const player = room.players.get(socket.id);
+      if (!player?.connected) throw new Error("Player is not connected.");
+      if (room.finalRevealSkipIds.has(socket.id)) throw new Error("You have already skipped.");
+
+      room.finalRevealSkipIds.add(socket.id);
+      callback({ ok: true });
+
+      const connectedPlayers = [...room.players.values()].filter(p => p.connected);
+      const everyoneSkipped = connectedPlayers.length > 0 && connectedPlayers.every(
+        p => room.finalRevealSkipIds.has(p.id)
+      );
+
+      if (everyoneSkipped) finishFinalReveal(room);
+      else emitRoom(room);
+    } catch (error) { callback({ ok: false, error: error.message }); }
+  });
+
   socket.on("game:next", (_payload, callback = () => {}) => {
     try {
       const room = requireRoom(socket);
       if (socket.id !== room.hostId) throw new Error("Only the host can continue.");
       if (room.phase !== "reveal") throw new Error("The round is not finished.");
+      if (room.roundNumber >= room.maxRounds) throw new Error("The game has reached its final round.");
       if (room.imageUrl) deleteFrame(room.imageUrl);
       room.imageUrl = null;
       startNextTurn(room);
@@ -405,6 +666,12 @@ io.on("connection", socket => {
     if (!room) return;
     const player = room.players.get(socket.id);
     if (player) player.connected = false;
+    if (room.phase === "finalReveal") {
+      const connectedPlayers = [...room.players.values()].filter(p => p.connected);
+      if (connectedPlayers.length > 0 && connectedPlayers.every(p => room.finalRevealSkipIds.has(p.id))) {
+        finishFinalReveal(room);
+      }
+    }
     if (room.hostId === socket.id) {
       const nextHost = [...room.players.values()].find(p => p.connected);
       room.hostId = nextHost?.id || null;
@@ -433,6 +700,12 @@ function parseTimestamp(value) {
   const fraction = Number(`0.${match[4] || 0}`);
   if (minutes > 59 || seconds > 59) return null;
   return hours * 3600 + minutes * 60 + seconds + fraction;
+}
+function formatTimestamp(seconds) {
+  const total = Math.floor(seconds);
+  const minutes = Math.floor(total / 60);
+  const remainder = total % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
 }
 function startNextTurn(room) {
   clearTimeout(room.timer);
@@ -470,6 +743,24 @@ function startNextTurn(room) {
   emitRoom(room);
   emitGuessProgress(room);
 }
+function finishFinalReveal(room) {
+  if (room.phase !== "finalReveal") return;
+  clearTimeout(room.timer);
+  room.timer = null;
+  room.deadline = null;
+  room.phase = "results";
+  emitRoom(room);
+}
+
+function startFinalReveal(room) {
+  clearTimeout(room.timer);
+  room.finalRevealSkipIds.clear();
+  room.phase = "finalReveal";
+  room.deadline = Date.now() + 5000;
+  room.timer = setTimeout(() => finishFinalReveal(room), 5000);
+  emitRoom(room);
+}
+
 function reveal(room) {
   if (room.phase !== "guessing") return;
 
@@ -518,8 +809,11 @@ function reveal(room) {
     selectorPlayerName: selector?.name || "Player"
   };
 
-  room.phase = "reveal";
-  emitRoom(room);
+  if (room.roundNumber >= room.maxRounds) startFinalReveal(room);
+  else {
+    room.phase = "reveal";
+    emitRoom(room);
+  }
 }
 server.on("error", err => console.error(err));
 const port = Number(process.env.PORT || 3001);
