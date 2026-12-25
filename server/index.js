@@ -29,10 +29,10 @@ app.use("/frames", express.static(path.join(__dirname, "public", "frames")));
 const rooms = new Map();
 const browseSessions = new Map();
 const maxPlayers = Number(process.env.MAX_PLAYERS || 8);
-const roundSeconds = Number(process.env.ROUND_SECONDS || 45);
-const guessSeconds = Number(process.env.GUESS_SECONDS || 25);
+const game = require("./round");
 
-function publicRoom(room) {
+function publicRoom(room, id) {
+  const selector = id === room.currentSelectorId;
   return {
     code: room.code,
     hostId: room.hostId,
@@ -46,10 +46,15 @@ function publicRoom(room) {
     finalRevealSkipIds: [...room.finalRevealSkipIds],
     currentSelectorId: room.currentSelectorId,
     timestampPlayerId: room.timestampPlayerId,
+    duration: room.duration,
+    durations: game.durations,
+    round: room.round ? game.view(room, id) : null,
     selectedVideo: room.selectedVideo ? {
-      videoId: room.selectedVideo.videoId,
-      title: room.selectedVideo.title,
-      animeTitle: room.selectedVideo.animeTitle,
+      ...(selector && room.phase === "confirming" ? {
+        videoId: room.selectedVideo.videoId,
+        title: room.selectedVideo.title,
+        animeTitle: room.selectedVideo.animeTitle
+      } : {}),
       durationSeconds: room.selectedVideo.durationSeconds
     } : null,
     imageUrl: room.imageUrl || null,
@@ -59,50 +64,9 @@ function publicRoom(room) {
 }
 
 function emitRoom(room) {
-  io.to(room.code).emit("room:update", publicRoom(room));
-}
-
-function emitGuessProgress(room) {
-  const eligiblePlayers = [...room.players.values()].filter(
-    p => p.connected && p.id !== room.currentSelectorId
-  );
-
-  io.to(room.code).emit("guess:progress", {
-    submitted: room.guesses.size,
-    total: eligiblePlayers.length
-  });
-}
-
-function normalize(value) {
-  return String(value || "")
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
-    .replace(/\s+/g, " ");
-}
-
-function similarity(a, b) {
-  a = normalize(a); b = normalize(b);
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  // Dice coefficient over character bigrams; tolerant of small typos.
-  const bigrams = s => {
-    const out = [];
-    for (let i = 0; i < s.length - 1; i++) out.push(s.slice(i, i + 2));
-    return out;
-  };
-  const aa = bigrams(a), bb = bigrams(b);
-  if (!aa.length || !bb.length) return a === b ? 1 : 0;
-  const counts = new Map();
-  for (const x of aa) counts.set(x, (counts.get(x) || 0) + 1);
-  let overlap = 0;
-  for (const x of bb) {
-    const n = counts.get(x) || 0;
-    if (n > 0) { overlap++; counts.set(x, n - 1); }
+  for (const p of room.players.values()) {
+    if (p.connected) io.to(p.id).emit("room:update", publicRoom(room, p.id));
   }
-  return (2 * overlap) / (aa.length + bb.length);
 }
 
 function getVideos() {
@@ -241,7 +205,7 @@ function createRoom(name) {
     preparedVideoPath: null,
     imageUrl: null,
     deadline: null,
-    guesses: new Map(),
+    duration: 120, round: null,
     lastResult: null, answerTitle: null, timer: null, processing: false
   };
   rooms.set(code, room);
@@ -258,10 +222,23 @@ function requireRoom(socket) {
   if (!room) throw new Error("Room not found.");
   return room;
 }
-function schedule(room, seconds, callback) {
+function tick(room, now = Date.now()) {
+  if (room.phase !== "guessing") return;
   clearTimeout(room.timer);
-  room.deadline = Date.now() + seconds * 1000;
-  room.timer = setTimeout(callback, seconds * 1000);
+  game.advance(room, now);
+  const r = room.round;
+  const players = game.guessers(room);
+  if (!r.remaining || players.every(p => r.entries.get(p.id).points)) return reveal(room);
+  if (!r.changed && players.every(p => r.votes.has(p.id))) {
+    r.changed = true;
+    room.phase = "timestamp";
+    room.deadline = null;
+    if (!room.players.get(room.timestampPlayerId)?.connected) {
+      room.timestampPlayerId = chooseOtherPlayer(room, room.currentSelectorId);
+    }
+  } else {
+    room.timer = setTimeout(() => tick(room), game.nextDelay(r));
+  }
   emitRoom(room);
 }
 
@@ -288,6 +265,17 @@ io.on("connection", socket => {
     socket.join(room.code);
     callback({ ok: true, room: publicRoom(room), playerId: socket.id });
     emitRoom(room);
+  });
+
+  socket.on("game:set-duration", ({ duration }, callback = () => {}) => {
+    try {
+      const room = requireRoom(socket);
+      if (socket.id !== room.hostId || room.phase !== "lobby") throw new Error("Only the lobby host can change duration.");
+      if (!game.durations.includes(duration)) throw new Error("Invalid round duration.");
+      room.duration = duration;
+      callback({ ok: true });
+      emitRoom(room);
+    } catch (error) { callback({ ok: false, error: error.message }); }
   });
 
   socket.on("game:set-rounds", ({ rounds }, callback = () => {}) => {
@@ -370,6 +358,7 @@ io.on("connection", socket => {
       newRoom.hostId = previousHostId;
       oldRoom.rematchRoomCode = newRoom.code;
       newRoom.maxRounds = oldRoom.maxRounds;
+      newRoom.duration = oldRoom.duration;
 
       for (const readyPlayer of readyPlayers) {
         const movedPlayer = { ...readyPlayer, score: 0, connected: true };
@@ -405,6 +394,7 @@ io.on("connection", socket => {
     try {
       const room = requireRoom(socket);
       if (socket.id !== room.hostId) throw new Error("Only the host can start the game.");
+      if (room.phase !== "lobby") throw new Error("Already started.");
       if (room.players.size < 2) throw new Error("At least two players are required.");
       startNextTurn(room);
       callback({ ok: true });
@@ -473,7 +463,7 @@ io.on("connection", socket => {
       }
 
       const cleanedTitle = String(animeTitle || "").trim().slice(0, 120);
-      if (!cleanedTitle) {
+      if (!game.normalize(cleanedTitle)) {
         throw new Error("Anime title is required.");
       }
 
@@ -496,7 +486,8 @@ io.on("connection", socket => {
         const prepared = await prepareVideo(room.selectedVideo.videoUrl);
 
         room.preparedVideoPath = prepared.videoPath;
-        room.timestampPlayerId = timestampPlayerId;
+        room.timestampPlayerId = room.players.get(timestampPlayerId)?.connected
+          ? timestampPlayerId : chooseOtherPlayer(room, room.currentSelectorId);
         room.processing = false;
         room.phase = "timestamp";
 
@@ -545,87 +536,71 @@ io.on("connection", socket => {
           `Timestamp must be between 00:00 and ${formatTimestamp(maximumTimestamp)}.`
         );
       }
+      if (room.round && seconds === room.lastTimestamp) throw new Error("Choose a different timestamp.");
       room.processing = true;
       room.phase = "processing";
       emitRoom(room);
       callback({ ok: true });
-      const result = await extractFrame(room.preparedVideoPath, seconds);
-      room.imageUrl = result.imageUrl;
-
-      deletePreparedVideo(room.preparedVideoPath);
-      room.preparedVideoPath = null;
-
-      room.phase = "guessing";
-      room.processing = false;
-      room.guesses.clear();
-
-      emitGuessProgress(room);
-
-      // io.to(room.code).emit("guess:progress", {
-      //   submitted: 0,
-      //   total: [...room.players.values()].filter(p => p.connected).length
-      // });
-      
-      schedule(room, guessSeconds, () => reveal(room));
-    } catch (error) {
-      if (room) {
+      try {
+        const result = await extractFrame(room.preparedVideoPath, seconds);
+        if (!rooms.has(room.code)) return deleteFrame(result.imageUrl);
+        if (room.imageUrl) deleteFrame(room.imageUrl);
+        room.imageUrl = result.imageUrl;
+        room.lastTimestamp = seconds;
+        room.round ??= game.createRound(room);
+        room.phase = "guessing";
+        room.processing = false;
+        const now = Date.now();
+        room.deadline = now + room.round.remaining;
+        tick(room, now);
+      } catch (error) {
         room.processing = false;
         room.phase = "timestamp";
+        if (!room.players.get(room.timestampPlayerId)?.connected) {
+          room.timestampPlayerId = chooseOtherPlayer(room, room.currentSelectorId);
+        }
         emitRoom(room);
+        io.to(room.timestampPlayerId).emit("game:error", error.message);
       }
-      socket.emit("game:error", error.message);
-    }
-  });
-
-  socket.on("guess:submit", ({ answer }, callback = () => {}) => {
-    try {
-      const room = requireRoom(socket);
-  
-      if (room.phase !== "guessing") {
-        throw new Error("Guessing is not open.");
-      }
-  
-      if (socket.id === room.currentSelectorId) {
-        throw new Error("The player who selected the anime cannot submit a guess.");
-      }
-  
-      const player = room.players.get(socket.id);
-  
-      if (!player?.connected) {
-        throw new Error("Player not available.");
-      }
-  
-      if (room.guesses.has(socket.id)) {
-        throw new Error("You already submitted an answer.");
-      }
-  
-      const guess = String(answer || "").trim().slice(0, 100);
-  
-      if (!guess) {
-        throw new Error("Enter an anime title.");
-      }
-  
-      room.guesses.set(socket.id, guess);
-  
-      callback({ ok: true });
-  
-      const eligiblePlayers = [...room.players.values()].filter(
-        p => p.connected && p.id !== room.currentSelectorId
-      );
-  
-      io.to(room.code).emit("guess:progress", {
-        submitted: room.guesses.size,
-        total: eligiblePlayers.length
-      });
-  
-      if (room.guesses.size >= eligiblePlayers.length) {
-        reveal(room);
-      }
-  
     } catch (error) {
       callback({ ok: false, error: error.message });
     }
   });
+
+  for (const event of ["guess:draft", "guess:submit", "timestamp:vote"]) {
+    socket.on(event, ({ answer, roundNumber }, callback = () => {}) => {
+      try {
+        const room = requireRoom(socket);
+        const now = Date.now();
+        const r = room.round;
+        const e = r?.entries.get(socket.id);
+        if (!e || room.phase !== "guessing" || room.roundNumber !== roundNumber ||
+            !room.players.get(socket.id)?.connected) throw new Error("Guessing is not available.");
+        if (now >= room.deadline) {
+          tick(room, now);
+          return callback({ ok: false, error: "Time is up." });
+        }
+        game.advance(room, now);
+        if (event === "timestamp:vote") {
+          if (r.changed || r.votes.has(socket.id)) throw new Error("Vote already used.");
+          r.votes.add(socket.id);
+        } else {
+          if (e.points || game.waiting(r, e)) throw new Error("Your input is locked.");
+          const text = String(answer || "").slice(0, 120);
+          if (event === "guess:draft") {
+            e.draft = text;
+            if (e.typing || !text) return;
+            e.typing = true;
+          } else {
+            if (!text.trim()) throw new Error("Enter an anime title.");
+            game.submit(room, socket.id, text);
+          }
+        }
+        callback({ ok: true });
+        tick(room, now);
+      } catch (error) { callback({ ok: false, error: error.message }); }
+    });
+  }
 
   socket.on("game:skip-final-results", (_payload, callback = () => {}) => {
     try {
@@ -682,7 +657,18 @@ io.on("connection", socket => {
       deletePreparedVideo(room.preparedVideoPath);
       room.preparedVideoPath = null;
       rooms.delete(room.code);
-    } else emitRoom(room);
+    } else if (room.phase === "guessing") {
+      tick(room);
+    } else {
+      if (room.phase === "timestamp" && room.timestampPlayerId === socket.id) {
+        room.timestampPlayerId = chooseOtherPlayer(room, room.currentSelectorId);
+        if (!room.timestampPlayerId && room.round) {
+          room.phase = "guessing";
+          return reveal(room);
+        }
+      }
+      emitRoom(room);
+    }
   });
 });
 
@@ -719,7 +705,7 @@ function startNextTurn(room) {
   if (active.length < 2) {
     room.phase = "lobby";
     emitRoom(room);
-    emitGuessProgress(room);
+  
     return;
   }
 
@@ -732,7 +718,7 @@ function startNextTurn(room) {
   room.currentSelectorId = selector.id;
   room.timestampPlayerId = null;
   room.selectedVideo = null;
-  room.guesses.clear();
+  room.round = null;
   room.lastResult = null;
   room.answerTitle = null;
   room.imageUrl = null;
@@ -741,7 +727,7 @@ function startNextTurn(room) {
   room.phase = "selecting";
 
   emitRoom(room);
-  emitGuessProgress(room);
+
 }
 function finishFinalReveal(room) {
   if (room.phase !== "finalReveal") return;
@@ -766,48 +752,21 @@ function reveal(room) {
 
   clearTimeout(room.timer);
 
-  // The player who selected the anime automatically receives one point.
-  const selector = room.players.get(room.currentSelectorId);
-
-  if (selector) {
-    selector.score += 1;
-  }
-
-  const answers = [...room.guesses.entries()].map(([id, guess]) => {
-    const score = similarity(guess, room.answerTitle);
-
-    return {
-      playerId: id,
-      playerName: room.players.get(id)?.name || "Player",
-      guess,
-      similarity: Math.round(score * 100),
-      correct: false
-    };
-  });
-
-  const highestScore = answers.length
-    ? Math.max(...answers.map(a => a.similarity))
-    : 0;
-
-  answers.forEach(answer => {
-    if (highestScore > 0 && answer.similarity === highestScore) {
-      answer.correct = true;
-
-      const player = room.players.get(answer.playerId);
-
-      if (player) {
-        player.score += 1;
-      }
-    }
-  });
-
+  room.deadline = null;
+  deletePreparedVideo(room.preparedVideoPath);
+  room.preparedVideoPath = null;
+  const r = room.round;
   room.lastResult = {
     correctTitle: room.answerTitle,
-    answers,
-    highestScore,
-    selectorPlayerId: room.currentSelectorId,
-    selectorPlayerName: selector?.name || "Player"
+    selectorPlayerName: room.players.get(room.currentSelectorId).name,
+    selectorPoints: r.selectorPoints,
+    answers: [...r.entries].map(([id, e]) => ({
+      playerId: id, playerName: room.players.get(id).name,
+      guess: e.guess || "—", similarity: e.similarity,
+      correct: e.points > 0, points: e.points, automatic: !!e.automatic
+    }))
   };
+  room.round = null;
 
   if (room.roundNumber >= room.maxRounds) startFinalReveal(room);
   else {
@@ -817,4 +776,5 @@ function reveal(room) {
 }
 server.on("error", err => console.error(err));
 const port = Number(process.env.PORT || 3001);
-server.listen(port, () => console.log(`Game server listening on http://localhost:${port}`));
+if (require.main === module) server.listen(port, () => console.log(`Game server listening on http://localhost:${port}`));
+module.exports = { server, io };

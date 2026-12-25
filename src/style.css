@@ -108,3 +108,26 @@ footer{text-align:center;color:#666677;font-size:11px;margin-top:22px}
     color: #aaa;
     font-size: 14px;
   }
+.game, .playerName, .scoreboard { min-width: 0; overflow-wrap: anywhere; }
+.roundClock { display:flex; align-items:center; justify-content:space-between; gap:6px; color:#c4b5fd; font-variant-numeric:tabular-nums; }
+.roundClock b { font-size:clamp(24px,5vw,36px); }
+.roundClock span { font-size:14px; font-weight:700; }
+.roundClock.Great { color:#ffd576; }
+.roundClock.Rush, .penalty { color:#ff727d; }
+.titleTiles, .tileWord { display:flex; justify-content:center; flex-wrap:wrap; gap:5px; max-width:100%; }
+.titleTiles { gap:10px 18px; margin:20px 0; }
+.tileWord span {
+  display:grid; place-items:center; width:clamp(21px,4vw,32px); aspect-ratio: .8;
+  border-radius:6px; border:1px solid #625879; background:#353044;
+  font-size:clamp(14px,3vw,20px); font-weight:800;
+}
+.tileWord .visibleTile { background:#ded4ff; color:#201834; }
+.activityList { margin-top:20px; color:white; font-size:14px; }
+.activityRow { display:grid; grid-template-columns:1fr 1.15fr 68px; gap:8px; padding:10px 0; border-bottom:1px solid #343443; font-variant-numeric:tabular-nums; }
+.activityRow > :last-child { text-align:right; }
+.Typing { color:#ffda61; }
+.Correct, .earned { color:#70e8aa; }
+@media(max-width:760px) {
+  .layout:has(.roundClock) .game { grid-row:1; padding:14px; }
+  .activityRow { font-size:12px; }
+}
