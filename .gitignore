@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+server/data/*
+!server/data/.gitkeep
+server/temp/*
+!server/temp/.gitkeep
+server/public/frames/*
+!server/public/frames/.gitkeep
