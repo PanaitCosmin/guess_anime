@@ -1,3 +1,4 @@
+import { cueFor, playCue, unlockSound, setSound, soundEnabled } from "./sounds.mjs";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import "./anime-selection.css";
@@ -20,7 +21,15 @@ export default function App() {
   const [roomCodeCopied, setRoomCodeCopied] = useState(false);
   const [roundChoice, setRoundChoice] = useState("5");
   const [customRounds, setCustomRounds] = useState("10");
+  const [audioOn, setAudioOn] = useState(soundEnabled);
+  const previousRoom = useRef(null);
   const [playerId, setPlayerId] = useState(null);
+  useEffect(() => {
+    if (!room || !playerId) return;
+    playCue(cueFor(previousRoom.current, room, playerId));
+    previousRoom.current = room;
+  }, [room, playerId]);
+
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [browseVideos, setBrowseVideos] = useState([]);
@@ -37,8 +46,7 @@ export default function App() {
   const [answer, setAnswer] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
-  const [guessProgress, setGuessProgress] = useState({ submitted: 0, total: 0 });
+  const [sending, setSending] = useState(false);
   const [finalCountdown, setFinalCountdown] = useState(5);
   const [playlistId, setPlaylistId] = useState("");
   const [catalogue, setCatalogue] = useState([]);
@@ -47,11 +55,9 @@ export default function App() {
   useEffect(() => {
     socket.on("room:update", setRoom);
     socket.on("game:error", setMessage);
-    socket.on("guess:progress", setGuessProgress);
     return () => {
       socket.off("room:update", setRoom);
       socket.off("game:error", setMessage);
-      socket.off("guess:progress", setGuessProgress);
     };
   }, []);
 
@@ -128,17 +134,13 @@ export default function App() {
   }, [room?.phase, room?.currentSelectorId, playerId, room?.selectedVideo?.videoId]);
 
   useEffect(() => {
-    setSubmitted(false);
     setAnswer("");
+    setSending(false);
+  }, [room?.code, room?.roundNumber]);
+
+  useEffect(() => {
     setTimestamp("");
     setMessage("");
-  
-    setGuessProgress({
-      submitted: 0,
-      total: room?.players?.filter(
-        p => p.connected && p.id !== room.currentSelectorId
-      ).length || 0
-    });
   }, [room?.phase, room?.roundNumber]);
 
   const me = room?.players?.find(p => p.id === playerId);
@@ -147,7 +149,9 @@ export default function App() {
   const isHost = room?.hostId === playerId;
   const isSelector = room?.currentSelectorId === playerId;
   const isTimestampPlayer = room?.timestampPlayerId === playerId;
-  const myGuess = room?.lastResult?.answers?.find(a => a.playerId === playerId);
+  const round = room?.round;
+  const activity = round?.activity.find(p => p.id === playerId);
+  const locked = sending || !!activity?.points || !!activity?.wait;
 
   useEffect(() => {
     if (!room) return;
@@ -210,6 +214,7 @@ export default function App() {
   }
   async function createRoom() {
     try {
+      unlockSound();
       localStorage.setItem("playerName", name);
       const result = await emitWithAck("room:create", { name });
       if (!result.ok) throw new Error(result.error);
@@ -218,6 +223,7 @@ export default function App() {
   }
   async function joinRoom() {
     try {
+      unlockSound();
       localStorage.setItem("playerName", name);
       const result = await emitWithAck("room:join", { code: roomCode, name });
       if (!result.ok) throw new Error(result.error);
@@ -354,10 +360,19 @@ export default function App() {
   }
   async function submitGuess(e) {
     e.preventDefault();
-    const result = await emitWithAck("guess:submit", { answer });
+    if (locked || !answer.trim()) return;
+    setSending(true);
+    const result = await emitWithAck("guess:submit", { answer, roundNumber: room.roundNumber });
     if (!result.ok) setMessage(result.error);
-    else setSubmitted(true);
+    else setAnswer("");
+    setSending(false);
   }
+
+  async function setting(event, payload) {
+    const result = await emitWithAck(event, payload);
+    if (!result.ok) setMessage(result.error);
+  }
+
   async function nextRound() {
     const result = await emitWithAck("game:next", {});
     if (!result.ok) setMessage(result.error);
@@ -380,7 +395,14 @@ export default function App() {
   return <main className="shell">
     <header className="topbar">
       <div className="brand"><div className="brandIcon">ア</div><div><h1>Anime Guessing</h1><p>Room {room.code} · {room.phase === "lobby" || room.phase === "results" ? `${room.maxRounds} rounds` : `Round ${room.roundNumber} / ${room.maxRounds}`}</p></div></div>
-      <div className="youTag">Playing as <b>{me?.name || name}</b></div>
+      <div style={{display:"flex", gap:10, alignItems:"center", flexWrap:"wrap"}}>
+        <button type="button" className="secondary" aria-label="Sound effects"
+          aria-pressed={audioOn} onClick={() => {
+            setSound(!audioOn);
+            setAudioOn(!audioOn);
+          }}>Sound {audioOn ? "on" : "off"}</button>
+        <div className="youTag">Playing as <b>{me?.name || name}</b></div>
+      </div>
     </header>
 
     <div className="layout">
@@ -408,6 +430,12 @@ export default function App() {
           <h2>Waiting for players</h2>
           <p>At least two players are needed to start.</p>
           <div className="roundSettings">
+            <label htmlFor="duration">Round duration</label>
+            <select id="duration" value={room.duration} disabled={!isHost}
+              onChange={e => setting("game:set-duration", { duration: Number(e.target.value) })}>
+              {room.durations.map(d => <option key={d} value={d}>{formatTime(d)}</option>)}
+            </select>
+            <small>Great and Normal each last a quarter of the round. Rush takes the final half.</small>
             <label htmlFor="round-count">Number of rounds</label>
             <select
               id="round-count"
@@ -518,7 +546,7 @@ export default function App() {
 
         {room.phase === "timestamp" && <div className="stage">
           <h2>{isTimestampPlayer ? "Choose the timestamp" : `${timestampPlayer?.name || "A player"} is choosing the timestamp`}</h2>
-          {/* <p className="muted">Selected video: <b>{room.selectedVideo?.title}</b></p> */}
+          {round && <p>Paused at {formatTime(round.seconds)} · Choose a different timestamp to resume.</p>}
           {isTimestampPlayer ? <div className="timestampForm">
           <label>
             Timestamp (00:00 MIN - {formatTime(Math.max(0, room.selectedVideo.durationSeconds - 15))} MAX)
@@ -540,56 +568,54 @@ export default function App() {
           </p>
         </div>}
 
-        {room.phase === "processing" && <div className="emptyState"><div className="spinner"/><h2>Preparing your question</h2><p>Downloading video on the host computer, extracting the frame and cleaning temporary files...</p><div className="steps"><span>Video download</span><span>Frame extraction</span><span>Temporary cleanup</span></div></div>}
+        {room.phase === "processing" && <Waiting text={round ? "Round paused while the new frame loads…" : "Extracting the frame…"}/>}
 
-        {room.phase === "guessing" && <div className="stage">
-          <h2>Which anime is this?</h2>
-
-          <p className="muted">
-            The selector automatically earns 1 point. Everyone else submits one answer.
-            The highest similarity score earns 1 point; ties share the point.
-          </p>
-
-          {room.imageUrl
-            ? <img className="questionImage" src={room.imageUrl} alt="Anime frame to identify"/>
-            : <Waiting text="Loading question image..."/>
-          }
-
-          {room.currentSelectorId === socket.id ? (
-            <div className="selectorMessage">
-              <h3>You selected the anime for this round!</h3>
-              <p>+1 POINT</p>
-              <span>Enjoy the round! Wait for the other players to submit their guesses.</span>
-            </div>
-          ) : submitted ? (
-            <div className="submitted">
-              <b>Answer submitted!</b>
-              <span>Waiting for the other players...</span>
-            </div>
-          ) : (
+        {room.phase === "guessing" && round && <div className="stage">
+          <div className={`roundClock ${round.period}`}>
+            <strong>{round.period} Time</strong>
+            <b>{formatTime(round.seconds)}</b>
+            <span>+{round.reward} pts</span>
+          </div>
+          <img className="questionImage" src={room.imageUrl} alt="Anime frame to identify"/>
+          <TitleTiles tiles={round.tiles}/>
+          {isSelector ? <p className="center">{round.period === "Great"
+            ? "Earn 1 point if nobody solves it during Great Time."
+            : round.selectorPoints ? "You earned 1 point." : "Solved during Great Time · 0 selector points"}</p>
+          : <>
             <form className="guessForm" onSubmit={submitGuess}>
-              <input
-                value={answer}
-                onChange={e => setAnswer(e.target.value)}
-                placeholder="Enter anime title..."
-                maxLength="100"
-              />
-              <button disabled={!answer.trim()}>Submit guess</button>
+              <input value={answer} disabled={locked} maxLength={120} autoComplete="off"
+                aria-label="Anime title" placeholder={activity?.points ? "Correct!" : "Enter anime title…"}
+                onChange={e => {
+                  setAnswer(e.target.value);
+                  socket.emit("guess:draft", { answer: e.target.value, roundNumber: room.roundNumber });
+                }}/>
+              <button disabled={locked || !answer.trim()}>Submit guess</button>
             </form>
-          )}
-
-          <p className="muted center">
-            {guessProgress.submitted} / {guessProgress.total} answers submitted
-            {/* {guessProgress.submitted || 0} / {guessProgress.total|| room.players.length} answers submitted */}
-          </p>
+            {!!activity?.wait && <p className="penalty" role="status">Wrong Answer. Try again in {activity.wait} sec</p>}
+            {!!activity?.points && <p className="earned">Correct! +{activity.points} points</p>}
+          </>}
+          <div className="activityList">
+            <div className="activityRow muted"><span>Player</span><span>Status</span><span>Round pts</span></div>
+            {round.activity.map(p => <div className="activityRow" key={p.id}>
+              <b>{p.name}{p.id === playerId ? " (you)" : ""}</b>
+              <span className={p.wait ? "penalty" : p.status}>{p.status}{p.wait ? ` [${p.wait}s]` : ""}</span>
+              <strong className={p.points ? "earned" : ""}>{p.points}</strong>
+            </div>)}
+          </div>
+          {/* <button className="full secondary" disabled={isSelector || round.voted || round.changed} */}
+          <button className="full secondary" disabled={isSelector || round.voted || round.changed}
+            onClick={() => setting("timestamp:vote", { roundNumber: room.roundNumber })}>
+            Vote New Timestamp [{round.votes} / {round.total}]{round.changed ? " · Used" : round.voted ? " · Voted" : ""}
+          </button>
         </div>}
 
         {(room.phase === "reveal" || room.phase === "finalReveal") && <div className="stage">
           <h2>Answer revealed</h2>
           {room.imageUrl && <img className="questionImage revealImage" src={room.imageUrl} alt="Anime frame"/>}
           <div className="correctAnswer"><small>Correct anime</small><h2>{room.lastResult?.correctTitle}</h2></div>
+          <p>Selector · {room.lastResult.selectorPlayerName} +{room.lastResult.selectorPoints}</p>
           <div className="answerList">
-            {(room.lastResult?.answers || []).map(a => <div className="answerRow" key={a.playerId}><span>{a.playerName}</span><b>{a.guess}</b><span className={a.correct ? "good" : "bad"}>{a.correct ? `+1 · ${a.similarity}%` : `${a.similarity}%`}</span></div>)}
+            {(room.lastResult?.answers || []).map(a => <div className="answerRow" key={a.playerId}><span>{a.playerName}</span><b>{a.guess}{a.automatic && " (at 00:00)"}</b><span className={a.correct ? "good" : "bad"}>{a.correct ? `+${a.points} · ${a.similarity}%` : `${a.similarity}%`}</span></div>)}
           </div>
           {room.phase === "finalReveal" ? (
             <div className="finalRevealActions">
@@ -688,6 +714,19 @@ export default function App() {
     {message && <p className="notice">{message}</p>}
     <footer>Host computer processes the video. Other players receive only the extracted image.</footer>
   </main>;
+}
+
+function TitleTiles({ tiles }) {
+  const words = [[]];
+  for (const tile of tiles) {
+    if (tile !== null && /\s/u.test(tile)) words.push([]);
+    else words[words.length - 1].push(tile);
+  }
+  return <div className="titleTiles" aria-label={tiles.map(t => t ?? "_").join("")}>
+    {words.map((word, i) => <div key={i} className="tileWord">
+      {word.map((ch, j) => <span key={j} className={ch === null ? "" : "visibleTile"}>{ch}</span>)}
+    </div>)}
+  </div>;
 }
 
 function FinalLeaderboard({ players }) {

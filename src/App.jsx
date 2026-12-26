@@ -1,3 +1,4 @@
+import { cueFor, playCue, unlockSound, setSound, soundEnabled } from "./sounds.mjs";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import "./anime-selection.css";
@@ -20,7 +21,15 @@ export default function App() {
   const [roomCodeCopied, setRoomCodeCopied] = useState(false);
   const [roundChoice, setRoundChoice] = useState("5");
   const [customRounds, setCustomRounds] = useState("10");
+  const [audioOn, setAudioOn] = useState(soundEnabled);
+  const previousRoom = useRef(null);
   const [playerId, setPlayerId] = useState(null);
+  useEffect(() => {
+    if (!room || !playerId) return;
+    playCue(cueFor(previousRoom.current, room, playerId));
+    previousRoom.current = room;
+  }, [room, playerId]);
+
   const [query, setQuery] = useState("");
   const [videos, setVideos] = useState([]);
   const [browseVideos, setBrowseVideos] = useState([]);
@@ -205,6 +214,7 @@ export default function App() {
   }
   async function createRoom() {
     try {
+      unlockSound();
       localStorage.setItem("playerName", name);
       const result = await emitWithAck("room:create", { name });
       if (!result.ok) throw new Error(result.error);
@@ -213,6 +223,7 @@ export default function App() {
   }
   async function joinRoom() {
     try {
+      unlockSound();
       localStorage.setItem("playerName", name);
       const result = await emitWithAck("room:join", { code: roomCode, name });
       if (!result.ok) throw new Error(result.error);
@@ -384,7 +395,14 @@ export default function App() {
   return <main className="shell">
     <header className="topbar">
       <div className="brand"><div className="brandIcon">ア</div><div><h1>Anime Guessing</h1><p>Room {room.code} · {room.phase === "lobby" || room.phase === "results" ? `${room.maxRounds} rounds` : `Round ${room.roundNumber} / ${room.maxRounds}`}</p></div></div>
-      <div className="youTag">Playing as <b>{me?.name || name}</b></div>
+      <div style={{display:"flex", gap:10, alignItems:"center", flexWrap:"wrap"}}>
+        <button type="button" className="secondary" aria-label="Sound effects"
+          aria-pressed={audioOn} onClick={() => {
+            setSound(!audioOn);
+            setAudioOn(!audioOn);
+          }}>Sound {audioOn ? "on" : "off"}</button>
+        <div className="youTag">Playing as <b>{me?.name || name}</b></div>
+      </div>
     </header>
 
     <div className="layout">
@@ -584,6 +602,7 @@ export default function App() {
               <strong className={p.points ? "earned" : ""}>{p.points}</strong>
             </div>)}
           </div>
+          {/* <button className="full secondary" disabled={isSelector || round.voted || round.changed} */}
           <button className="full secondary" disabled={isSelector || round.voted || round.changed}
             onClick={() => setting("timestamp:vote", { roundNumber: room.roundNumber })}>
             Vote New Timestamp [{round.votes} / {round.total}]{round.changed ? " · Used" : round.voted ? " · Voted" : ""}
